@@ -7,7 +7,7 @@ Each folder contains one add-on with its documentation (`README.md`) and the bui
 | Project | Description | Available versions |
 | ------- | ----------- | ------------------ |
 | [basic-profiles](basic-profiles) | Collection of useful profiles, e.g. debounce, round, threshold and time-weighted average. | OH 5.1 |
-| [boschthermotechnology](boschthermotechnology) | Integrates Bosch and Buderus heating systems via the Bosch Thermotechnology PointT cloud. | OH 5.3 |
+| [boschthermotechnology](boschthermotechnology) | Integrates Bosch and Buderus heating systems via the Bosch Thermotechnology PointT cloud. | OH 5.3, OH 5.4 |
 | [brightsky](brightsky) | Provides weather data from the German Weather Service (DWD) via the Bright Sky API. | OH 5.2 |
 | [dirigera](dirigera) | Integrates the IKEA DIRIGERA gateway and its connected smart home devices, including Matter devices. | OH 5.2, OH 5.3 |
 | [e3dc-rscp](e3dc-rscp) | Integrates E3/DC home power plants, including battery and wallboxes, via the RSCP interface. | OH 5.3 |
