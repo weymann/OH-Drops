@@ -1,108 +1,287 @@
 # EEBus Binding
 
-This binding connects openHAB to devices that speak **EEBUS** (SHIP for transport, SPINE for the data model), for example a Hager Energy S10, an evcc HEMS or another openHAB instance.
-openHAB can take both sides of the supported use cases:
+This binding connects openHAB with devices that speak **EEBus**, an open and vendor independent interface for energy management in buildings. openHAB can be the energy manager itself, or a device controlled by one.
 
-- **Energy Guard** (value provider): openHAB commands a power limit to a controllable system (LPC / LPP, Client role).
-- **Controllable System** (value consumer): openHAB receives a power limit from an Energy Guard and exposes the resulting state (LPC / LPP, Server role).
-- **Monitoring** (MPC, MGCP): openHAB reads power, energy, current, voltage and frequency from a monitoring device.
+EEBus comes from Germany and is mainly used there, e.g. to limit the power of wallboxes and heat pumps on request of the grid operator. Parts of it are European (EN 50631) and international standards (IEC 63380 for charging stations), but outside of Europe other protocols like OpenADR or ECHONET Lite are more common. Check whether your device and your grid operator support EEBus.
 
-The binding embeds jeebus.ship 3.4.0 and jeebus.spine 4.3.0 (pinned in `pom.xml`).
+## Why EEBus
+
+Wallboxes, heat pumps and the control box behind a smart meter gateway (SMGW) offer EEBus as a common, local interface without a cloud. With this binding openHAB can take part directly, without a vendor specific binding for each device.
+
+**Example:** the grid operator limits your house to 4200 W.
+
+```text
+Control box at the SMGW  --- limit 4200 W --->  openHAB (HEMS)  --- limit 3000 W --->  Wallbox
+                                                                --- limit 1200 W --->  Heat pump
+```
+
+1. The control box sends the limit over EEBus. openHAB shows it on the Channels `lpc#limit-active` and `lpc#limit-value`.
+1. Your rule decides who gets how much power, e.g. depending on the battery or the temperature in the house.
+1. The binding sends the limits to the wallbox and the heat pump over EEBus. They report their power back.
+
+The same way openHAB can limit the charging current of a vehicle, start the heat pump with surplus power, or move the start of a washer, a dryer and a dishwasher. See [HEMS](#hems-hems) for all functions.
+
+## Read This First
+
+- **Deleting a Thing can lose the pairing.** Create it again with the identical Thing UID, otherwise it gets a new certificate and all devices have to be paired again. See [Keep the Certificate](#keep-the-certificate).
+- **The EEBus library is not fully stable yet.** The binding uses jeebus.ship and jeebus.spine, which have open issues with visible effects. See [Known Issues of jeebus](#known-issues-of-jeebus).
+- **Only partly tested with real devices.** So far only the Hager Energy S10 was used, other functions were tested with simulated devices. See [Tested With](#tested-with).
+- **The binding does not switch anything.** It transports limits and values. A rule has to distribute and apply a received limit. Do not rely on it as the only protection against overload, and check yourself whether your installation meets the requirements of the grid operator.
+- **Set the failsafe limit.** If the connection to the grid operator or the energy manager is lost, the failsafe limit applies. Its default is 0 W. See [Thing Configuration](#thing-configuration).
+- **Both sides have to trust each other.** openHAB needs the SKI of the device and the device needs the SKI of the Thing. See [Trust](#trust).
+- **Prepare for debugging.** Switch on the debug log before you connect a new device and keep the content of the discovery Channel. Both help with every problem report. See [Debugging](#debugging).
+
+## Getting Started
+
+**Without a device:** the [Demo](#demo) runs completely inside one openHAB, from the grid operator to the washer.
+
+**With a device:**
+
+1. Accept the device from the Inbox. It has to be in the same network, because devices are found with mDNS.
+1. Create a `hems` Thing with a Thing ID you choose yourself, e.g. `eebus:hems:home`, and select the device, e.g. as wallbox.
+1. Enter the SKI of the Thing (Thing property `localSki`) in the app or web interface of the device.
+
+## Debugging
+
+### Debug Log
+
+Two loggers are important. Set them in the openHAB console:
+
+```shell
+log:set DEBUG org.openhab.binding.eebus
+log:set DEBUG org.openmuc.jeebus
+```
+
+| Logger | Shows |
+|--------|-------|
+| `org.openhab.binding.eebus` | what the binding does: devices found, partners, received and sent limits and values |
+| `org.openmuc.jeebus` | what the EEBus library does: connection, trust, and direction and type of each message, but not its content |
+
+To see the complete content of the messages openHAB sends, use this in addition. The content of received messages is not logged by the library.
+
+```shell
+log:set TRACE org.openmuc.jeebus.spine.impl.parser.MessageParser
+```
+
+To log everything from the beginning, disable the Thing, set the levels and enable the Thing again. The messages are in `openhab.log`. The log grows quickly, so switch back afterwards with `log:set DEFAULT` and the same logger name.
+
+For a problem report, note the time and what you did, and add the log from the start of the Thing and the content of the [discovery Channel](#discovery-channel) of the device. The log contains IP addresses, SKIs and device names. Check this before you publish it.
+
+### Discovery Channel
+
+The Channel `discovery` shows what a connected device offers: its entities, features and use cases as JSON. It is an advanced Channel, so switch on "Show advanced" on the Channels page of the Thing. Link it to a `String` Item:
+
+```java
+String Wallbox_Discovery { channel="eebus:hems:home:wallbox-device#discovery" }
+```
+
+| Thing | Channel | Device |
+|-------|---------|--------|
+| `hems` | `gateway-device#discovery`, `wallbox-device#discovery`, `heatpump-device#discovery`, `inverter-device#discovery`, `washer-device#discovery`, `dryer-device#discovery`, `dishwasher-device#discovery` | the device selected for this role |
+| `shadow-...` | `device#discovery` | the HEMS selected as `ski` |
+| `energy-guard` | `device#discovery` | the device in `trustedSkis` that was connected or changed last |
+
+The value is updated after connecting and when the device changes its structure, e.g. when a vehicle is plugged in. It is `UNDEF` while the device is not connected. If `useCaseDiscovery` is missing, the device did not report its use cases.
+
+The text can have more than 10000 characters. Exclude the Item from persistence. The JSON contains the device address, which can include a serial number. Check this before you publish it.
+
+### Discovery Files
+
+The EEBus library can write the same result into a file. This is switched off by default. To get the files in the log directory of openHAB, add this JVM parameter and restart openHAB:
+
+```text
+-Djeebus.logDiscoveryDirectory=<log directory>
+```
+
+| Installation | Where | Example |
+|--------------|-------|---------|
+| Linux package, openHABian | `/etc/default/openhab` | `EXTRA_JAVA_OPTS="-Djeebus.logDiscoveryDirectory=/var/log/openhab"` |
+| Docker | environment variable of the container | `EXTRA_JAVA_OPTS=-Djeebus.logDiscoveryDirectory=/openhab/userdata/logs` |
+| Windows, manual installation | before `start.bat` in the same command window | `set EXTRA_JAVA_OPTS=-Djeebus.logDiscoveryDirectory=C:\openHAB\userdata\logs` |
+
+If `EXTRA_JAVA_OPTS` already has a value, add the parameter to it, separated by a space.
+
+Each device gets its own file, e.g. `discovery-d__n_OPHAB-DemoWallbox-0003.json`. It is written after the device is connected and overwritten at the next connection. The file name and the content contain the device address, which can include a serial number. Check this before you publish a file.
+
+## Keep the Certificate
+
+Every Thing that represents openHAB has its own certificate. Its SKI is what other devices trust. The certificate belongs to the **Thing UID**, i.e. the Thing type together with the Thing ID:
+
+| Action | Certificate | Pairing |
+|--------|-------------|---------|
+| Restart openHAB, disable the Thing or change its parameters | kept | kept |
+| Delete the Thing and create it again with the **identical** Thing UID | kept | kept |
+| Delete the Thing and create it with **another** Thing UID | new | **lost**, pair all devices again |
+
+The UI suggests a random Thing ID. Choose an own one that you can remember, or note it before you delete the Thing. If you already created a Thing with another ID, delete it and use the old ID again: the old certificate still exists.
+
+The certificates are stored in `$OPENHAB_USERDATA/eebus`. Include this folder in your backup and keep it secret, it contains the private keys.
+
+## Known Issues of jeebus
+
+The binding embeds jeebus.ship 3.4.0 and jeebus.spine 4.3.0. If you do the following in openHAB, you can notice their open issues. The times were measured with the [Demo](#demo) and a simulated device.
+
+| If you ... | ... this happens | What helps | Issue |
+|------------|------------------|------------|-------|
+| disable and enable a Thing, or change its parameters | The devices are disconnected for 1 to 2 minutes, limits are not transferred meanwhile. The Thing stops slowly, because it waits up to 60 s per Heartbeat | Wait. Change all parameters before you save | [jeebus.spine #16](https://github.com/openmuc/jeebus.spine/issues/16) |
+| stop openHAB | openHAB can take 30 s or longer to stop | Wait | [jeebus.spine #16](https://github.com/openmuc/jeebus.spine/issues/16) |
+| switch off a device for a while | Its values become `UNDEF`. The connection comes back by itself, usually within 1 minute after the device is back. The library alone would double the waiting time up to one day, the binding limits it to 1 minute | Wait | none, the missing reconnect of [jeebus.ship #25](https://github.com/openmuc/jeebus.ship/issues/25) is solved since version 3.3.0 |
+
+As soon as the connection to a device is lost, its values become `UNDEF` and `connected` becomes `OFF`. Limits you commanded are kept and sent again after the reconnect. Your rules have to handle `UNDEF`. See also [Known Limitations](#known-limitations).
+
+The complete list for developers is in `docs/jeebus-todo.md`. All open issues: [jeebus.spine](https://github.com/openmuc/jeebus.spine/issues), [jeebus.ship](https://github.com/openmuc/jeebus.ship/issues).
+
+## Tested With
+
+| Function | Real device | Independent simulation | Between Things of this binding |
+|----------|-------------|------------------------|--------------------------------|
+| LPC (consumption limit) | Hager Energy S10, openHAB as Energy Guard | yes, both directions | yes |
+| LPP (production limit) | no | yes, gateway to HEMS and to inverter | yes |
+| MPC (power of wallbox, heat pump and inverter) | no | yes | yes, power only |
+| MGCP (grid connection point) | no | yes | no |
+| EVSECC, EVCC, EVCEM (charging) | no | yes, openHAB as wallbox, without EVSECC | yes |
+| OPEV (charging current limit) | no | yes, both directions | yes |
+| OSCEV (surplus charging), EVSOC (state of charge) | no | yes, both directions | yes |
+| FSWG (white goods) | no | no | yes |
+| OHPCF (heat pump flexibility) | no | yes, openHAB as heat pump | yes |
+
+"Independent simulation" is a simulated device that uses another EEBus library than this binding.
 
 Further documentation lives next to the code:
 
-- `docs/ADR/` - one architecture decision record per design decision (referenced below as ADR-nnn).
-- `docs/CONCEPT.md` - overall concept.
-- `docs/TEST_PAIRING.md` - step-by-step pairing tests against a real device and between two openHAB Bridges.
-- `docs/SKI.md` - reference values from the first real-device pairing.
+- `docs/TEST_PAIRING.md` - manual tests with a real Hager Energy S10.
+- `docs/eebus-todo.md` - open work on the binding.
+- `docs/SKI.md` - identity and trust, e.g. what happens if a Thing is created again.
 
 ## Supported Things
 
-Names follow the EEBUS/SHIP/SPINE vocabulary (ADR-024). The Bridge was called `oh-device` before ADR-069.
+Every Thing below, except `hw-device`, is one device in the EEBus network with its own certificate and port.
 
-| Thing Type        | Kind    | Description |
-|-------------------|---------|-------------|
-| `shadow`          | Bridge  | One local EEBUS SHIP/SPINE service instance: own certificate, own mDNS presence, own SHIP server port. |
-| `hw-device`       | Thing   | A real EEBUS device seen on the network, identified by its SKI. Top level (no Bridge), carries no channels and implies no trust. |
-| `oh-eg-config`    | Thing   | Energy Guard (LPC/LPP Client). Writable `lpc`/`lpp` channels. |
-| `oh-cs-config`    | Thing   | Controllable System (LPC/LPP Server). Read-only `lpc`/`lpp` channels, state, heartbeat. |
-| `oh-hems-config`  | Thing   | Complete HEMS in one Thing (ADR-053): Controllable System for the CLS gateway plus one Energy Guard each for a wallbox and a heat pump, each with its own limit. At most one per Bridge. |
-| `oh-wallbox-config` | Thing | HEMS counterpart for a wallbox (ADR-064): Controllable System (LPC Server) that obeys the HEMS limit, plus MPC Server for its consumption. Own Bridge, default entity type `EVSE`. |
-| `oh-wb-s10-config` | Thing | Wallbox counterpart shaped exactly like the Hager S10 discovery (ADR-067): EVSE with LPC, MPC, EVSECC and child EV with EVCC, EVCEM. |
-| `oh-hvac-s10-config` | Thing | Heat pump counterpart for the Hager S10 (ADR-067): HeatPumpAppliance with LPC, MPC and child Compressor with OHPCF (Scenario 1). |
-| `oh-hvac-config`  | Thing   | HEMS counterpart for a heat pump / HVAC device (ADR-064): same structure as `oh-wallbox-config`, default entity type `HeatPumpAppliance`. |
-| `oh-entity`       | Thing   | Generic entity. Use cases are selected by hand, channels are created dynamically once a use case is detected. |
+### openHAB Is the Energy Manager
 
-All `oh-*-entity` Things are children of a `shadow` Bridge and are additive: they can be mixed freely under the same Bridge.
+| Thing Type | Description |
+|------------|-------------|
+| `hems` | Complete energy manager (HEMS). It receives the limits and measurements of the grid operator and controls a wallbox with its vehicle, a heat pump, an inverter and up to three white goods. |
 
-### `shadow` (Bridge)
+### Shadow Things: openHAB Presents Another Device
 
-- Its local SPINE use case set is **derived** from the attached entity Things on every `initialize()` (`oh-eg-config` contributes LPC+LPP Client, `oh-cs-config` LPC+LPP Server, `oh-wallbox-config`/`oh-hvac-config` LPC+MPC Server; ADR-027, ADR-064).
-- Every config change of the Bridge and every lifecycle event of a child entity triggers a full rebuild of the local SPINE device. To avoid several rebuilds while you change many Things, disable the Bridge first and enable it afterwards.
-- **The Thing ID matters.** The SHIP certificate (and therefore the SKI that real devices trust) is persisted per Thing ID. If you recreate the Bridge, reuse the exact same ID to keep the certificate and the trust relationship.
-- **The SHIP identity is frozen after the first successful start** (ADR-050).
-  `vendorCode`, `deviceModel` and `serialNumber` form the SHIP ID (`<vendorCode>-<deviceModel>-<serialNumber>`) and the SPINE device address. They are stored as Thing properties (`identityVendorCode`, `identityDeviceModel`, `identitySerialNumber`) and later config changes are ignored with a warning.
-  Reason: a real device such as the Hager Energy S10 closes the connection as soon as the identity of an already paired peer changes.
-  To really change the identity, remove and re-create the Thing (same Thing ID keeps the SKI) and pair again.
+A shadow Thing presents a device **without** EEBus as an EEBus device: it sends the values of your Items to an energy manager and shows the limits it receives. A real EEBus wallbox does not need a shadow Thing, select it in the `hems` Thing instead.
 
-### Entity Things
+| Thing Type | Description |
+|------------|-------------|
+| `shadow-wallbox` | Wallbox with vehicle: receives a power limit and a charging current limit per phase, reports its power and the charging data. |
+| `shadow-heatpump` | Heat pump: receives a power limit, reports its power and can offer flexible power that the energy manager schedules, pauses and stops. |
+| `shadow-inverter` | Inverter with PV or battery: receives a limit for its production and one for its consumption, reports its power. |
+| `shadow-whitegoods` | Washer, dryer or dishwasher whose start the energy manager can move. |
 
-All entity Things share:
+You only have to link the Channels your device supports. The power limit and the power are sufficient for a simple device.
 
-| Name            | Type | Description | Default | Required | Advanced |
-|-----------------|------|-------------|---------|----------|----------|
-| `ski`           | text | SKI (40 hex characters) of the remote device this entity lives on, or the Thing UID of a local Bridge (see "Trust"). Left empty it is auto-selected once the Bridge trusts exactly one device. Not available on `oh-eg-config`. | - | no | no |
-| `entityAddress` | text | SPINE address of the entity on the device. For reference only. | - | no | yes |
-| `shipId`        | text | Learned during the first successful handshake, normally empty. | - | no | yes |
-| `entityType`    | text | SPINE entity type the shared local entity presents (ADR-042). Allowed values depend on the Thing type. | `CEM` | no | yes |
+### Real Devices
 
-Additional parameters:
+| Thing Type | Description |
+|------------|-------------|
+| `hw-device` | A real EEBus device found in the network. It has no Channels and does not establish trust, it only makes the device selectable in the other Things. |
 
-- `oh-entity`: `supportedUseCasesClient`, `supportedUseCasesServer` (list of use cases to detect or to offer).
-- `oh-wallbox-config`, `oh-hvac-config`: `failsafeConsumptionLimitSeedWatts` (default `0` W) and `failsafeDurationMinimumSeedSeconds` (default `120` s), as on `oh-cs-config`; no production seed. `ski` is the SKI of the HEMS. `entityType` offers the types permitted for both LPC Controllable System and MPC Monitored Unit (`Compressor`, `EVSE`, `HeatPumpAppliance`, `Inverter`, `SmartEnergyAppliance`, `SubMeterElectricity`).
-- `oh-cs-config`: `failsafeConsumptionLimitSeedWatts` (default `0` W), `failsafeProductionLimitSeedWatts` (default `0` W), `failsafeDurationMinimumSeedSeconds` (default `120` s). They seed the failsafe values at every start; afterwards only a paired Energy Guard can change them over EEBUS.
+### Only for Testing
 
-### `shadow` Bridge parameters
+| Thing Type | Description |
+|------------|-------------|
+| `energy-guard` | **Only for testing purposes.** You can test sending and cancelling limits. In a real installation this is the hardware of your grid operator. |
 
-| Name                  | Type    | Description | Default | Required | Advanced |
-|-----------------------|---------|-------------|---------|----------|----------|
-| `deviceType`          | text    | SPINE device type presented in detailed discovery (ADR-044). Independent of `entityType`. | `EnergyManagementSystem` | no | no |
-| `vendorCode`          | text    | 5-character vendor code. Part of the SHIP ID, pinned at first start. | - | yes | no |
-| `deviceBrand`         | text    | Brand, announced via mDNS. | - | yes | no |
-| `deviceModel`         | text    | Model, announced via mDNS. Part of the SHIP ID, pinned at first start. | - | yes | no |
-| `serialNumber`        | text    | Serial number. Part of the SHIP ID, pinned at first start. | - | yes | no |
-| `mdnsServiceInstance` | text    | Friendly service name other devices see. | - | yes | no |
-| `port`                | integer | WebSocket port of the local SHIP server. Empty: a free port from 4711 to 4810 is assigned. | - | no | yes |
-| `trustedSkis`         | text[]  | SKIs or Thing UIDs of local Bridges this Bridge trusts (see "Trust"). | - | no | yes |
-| `connectToPeers`      | boolean | Actively dial trusted peers found via mDNS in addition to accepting incoming connections. | `true` | no | yes |
-| `preferIpv4`          | boolean | Bind and announce the SHIP server on IPv4. | `true` | no | yes |
+## Thing Configuration
 
-The SHIP registration (mDNS TXT record) announces `brand`, `type`, `id` and `model` of the Bridge, like a real device does (ADR-050).
-SHIP auto-accept is not offered any more (ADR-051); trust is always established explicitly.
+### Connected Devices
+
+A selected device is trusted and connected. Enter its SKI (40 hex characters), or the Thing UID if it is another Thing of this openHAB. The list offers all known devices.
+
+| Thing Type | Parameters | Description |
+|------------|------------|-------------|
+| `hems` | `gatewaySki`, `wallboxSki`, `heatPumpSki`, `inverterSki`, `washerSki`, `dryerSki`, `dishwasherSki` | The device at each place, all are optional. |
+| `shadow-wallbox`, `shadow-heatpump`, `shadow-inverter`, `shadow-whitegoods` | `ski` | The energy manager. |
+| `energy-guard` | `trustedSkis` | All devices that get the limits. |
+| all others | `trustedSkis` (advanced) | Devices that may connect in addition. Their measured values are not shown, but a limit they send is applied. |
+
+A Thing without a selected device is `ONLINE` with a hint. It already has its SKI, so you can enter it in the device first.
+
+### Identity
+
+| Name                  | Type | Description | Default | Required | Advanced |
+|-----------------------|------|-------------|---------|----------|----------|
+| `vendorCode`          | text | 5-character vendor code. Part of the SHIP ID, fixed at the first start. | - | yes | no |
+| `deviceModel`         | text | Model. Part of the SHIP ID, fixed at the first start. | depends on the Thing type | yes | no |
+| `serialNumber`        | text | Serial number. Part of the SHIP ID, fixed at the first start. Use another one for each Thing. | - | yes | no |
+| `mdnsServiceInstance` | text | Name other devices see. | - | yes | no |
+| `deviceType`          | text | SPINE device type. Not available for `shadow-whitegoods`, there it follows from `entityType`. | depends on the Thing type | no | yes |
+| `entityType`          | text | SPINE Entity type. For `shadow-whitegoods` it is `Washer`, `Dryer` or `Dishwasher` and not advanced. Not available for `shadow-wallbox` and `shadow-inverter`, there it is always `EVSE` and `Inverter`. | depends on the Thing type | no | yes |
+| `egEntityType`        | text | Only `hems`: Entity type presented to the wallbox, the heat pump and the inverter. | `GridGuard` | no | yes |
+| `deviceName`, `vendorName`, `brandName` | text | Only `shadow-wallbox`: manufacturer data presented to the energy manager. | `openHAB` | no | yes |
+
+**The SHIP ID is fixed after the first start.** It consists of `<vendorCode>-<deviceModel>-<serialNumber>` and is stored in the Thing properties `identityVendorCode`, `identityDeviceModel` and `identitySerialNumber`. Later changes are ignored with a warning, because a real device such as the Hager Energy S10 closes the connection if the identity of a paired device changes. To change it, delete the Thing, create it again and pair the devices again.
+
+### Failsafe
+
+For `hems`, `shadow-wallbox`, `shadow-heatpump` and `shadow-inverter`. The values are used after every start, afterwards only the other side can change them over EEBus.
+
+| Name                                 | Type    | Description | Default |
+|--------------------------------------|---------|-------------|---------|
+| `failsafeConsumptionLimitSeedWatts`  | decimal | Consumption limit in W if the connection is lost. | `0` |
+| `failsafeProductionLimitSeedWatts`   | decimal | Only `hems` and `shadow-inverter`: production limit in W if the connection is lost. | `0` |
+| `failsafeDurationMinimumSeedSeconds` | integer | Minimum duration of the failsafe limit in seconds. | `7200` |
+
+**The failsafe limit also applies after every start.** The state is then 0 (Init) until the energy manager sends a limit, at most for 2 minutes. It is also 0 while the Thing is stopped or disabled. This is required by rules LPC-901/1 and LPC-906 of the specification below. `limit-active` is `OFF` in the states 0 (Init) and 3 (Failsafe), so your rules have to check `state`:
+
+| `state` | Limit that applies |
+|---------|--------------------|
+| 0 Init, 3 Failsafe | `failsafe-limit-value` |
+| 2 Limited | `limit-value` |
+| 1 Unlimited (Controlled), 4 Unlimited (Autonomous) | none |
+
+**Failsafe of an inverter:** both limits are 0 W by default. If the connection to the energy manager is lost, the inverter then must not produce anything and must not charge a battery from the grid. Set `failsafeProductionLimitSeedWatts` to a value your installation permits, otherwise you lose the energy of the sun.
+
+**Failsafe duration:** the specification requires a value between 2 and 24 hours (7200 to 86400 s), see rules LPC-022/1 and LPC-022/3 in [EEBus UC TS Limitation of Power Consumption V1.0.0](https://www.eebus.org/wp-content/uploads/2023/04/EEBus_UC_TS_LimitationOfPowerConsumption_V1.0.0_public.pdf). The binding does not check this. Use a shorter `failsafeDurationMinimumSeedSeconds` only for tests, other devices may reject it or behave differently.
+
+### Vehicle
+
+Only for `shadow-wallbox`.
+
+| Name                            | Type    | Description | Default |
+|---------------------------------|---------|-------------|---------|
+| `evMacAddress`                  | text    | MAC address of the vehicle. | `02-00-00-00-00-01` |
+| `evCommunicationStandard`       | text    | `iec61851`, `iso15118-2ed1` or `iso15118-2ed2`. | `iec61851` |
+| `evAsymmetricChargingSupported` | boolean | Whether the phases can be limited separately. | `true` |
+| `evMinPowerWatts`               | decimal | Minimum charging power in W. | `1380` |
+| `evMaxPowerWatts`               | decimal | Maximum charging power in W. | `11040` |
+
+### Connection
+
+All parameters are advanced.
+
+| Name             | Type    | Description | Default |
+|------------------|---------|-------------|---------|
+| `port`           | integer | Port of the local server. Empty: a free port from 4713 to 4810 is assigned. | - |
+| `connectToPeers` | boolean | Connect to the selected devices actively, in addition to accepting their connections. | `true` |
+| `preferIpv4`     | boolean | Use IPv4 for the local server. | `true` |
+
+Every change of a parameter restarts the connection of this Thing, see [Known Issues of jeebus](#known-issues-of-jeebus).
 
 ## Discovery
 
 Real devices are discovered via mDNS (`_ship._tcp.local.`, SHIP 7.3.2) as soon as the binding is installed.
 They appear in the Inbox without any prerequisite Thing, unless their SKI already belongs to an existing `hw-device` Thing.
 
-Inside a running Bridge the binding resolves a SPINE partner address to the SKI of the partner.
+Inside a running Thing the binding resolves a SPINE partner address to the SKI of the partner.
 Since jeebus.ship 3.2.1 the partner address is the **SHIP ID** of the partner (for example `OPHAB-Energy Guard-0001` or `S10-492011009322`), not `ip:port` any more; the binding therefore also indexes the mDNS TXT field `id`.
 
 ## Trust
 
-Trust is SKI based and a **Bridge level** decision (ADR-024, ADR-027).
+Trust is based on the SKI and necessary on both sides.
 
-1. Add the SKI of a device to the `trustedSkis` of the Bridge. The list offers known `hw-device` Things and other local Bridges; free text is possible.
-1. Create an entity Thing (`oh-eg-config`, `oh-cs-config` or `oh-entity`) under the Bridge. An entity whose SKI is not trusted stays `OFFLINE` / `CONFIGURATION PENDING`.
-1. **The remote device has to trust openHAB too.** Enter the SKI of your Bridge (shown as Thing property `localSki`) on the other device, for a real device usually in its own app or web interface. As long as one side does not trust the other, SHIP stays in `connectionHello` pending/ready and no data flows.
-1. To revoke trust remove the SKI from `trustedSkis`. Entity Things with that SKI go back to `OFFLINE`.
+1. Select the device in the Thing, e.g. as `wallboxSki` of the `hems` Thing. The binding trusts every selected device.
+1. **The device has to trust openHAB too.** Enter the SKI of your Thing (Thing property `localSki`) on the device, usually in its app or web interface. As long as one side does not trust the other, the connection stays pending and no data flows.
+1. To revoke the trust, remove the device from the Thing.
 
-Two Bridges in the same openHAB (a typical test setup) have to trust each other as well.
-Use the Thing UID of the other Bridge instead of its SKI, for example `trustedSkis="eebus:shadow:hems"` (ADR-073).
-The same works for `ski`, `gatewaySki`, `wallboxSki` and `heatPumpSki`.
-A Bridge that refers to an unknown or disabled Bridge is `OFFLINE` / `CONFIGURATION ERROR` and starts as soon as that Bridge is available.
-
-If you let both Bridges talk to a real device, remember that all of them announce from the same host address.
+Two Things in the same openHAB have to select each other as well. Use the Thing UID instead of the SKI, for example `ski="eebus:hems:home"`.
+A Thing that refers to an unknown or disabled Thing is `OFFLINE` / `CONFIGURATION ERROR` and starts as soon as that Thing is available.
 
 ## Channels
 
@@ -116,15 +295,15 @@ All values flow through Channels. There are two kinds, and they are linked diffe
   Link them to **existing Items** and use the **`follow` profile**. The Channel then follows every state change of that Item and sends it to EEBus.
   The intended use is forwarding values from non-EEBus openHAB Things (e.g. an inverter measurement) to EEBus without a rule.
 
-**Currently the only write-only Channels are those of the Energy Guard (`oh-eg-config`), and the Energy Guard is only a simulation** (see below).
+**Currently the only write-only Channels are those of the Energy Guard (`energy-guard`), and the Energy Guard is only a simulation** (see below).
 Sending measurements of a non-EEBus device to EEBus (e.g. MGCP from an inverter) is not implemented yet; MGCP and MPC are read-only (Client role).
 
 ```java
 // Read-only Channel: new Item that receives what the device reports
-Number:Power CS_Lpc_Limit { channel="eebus:oh-cs-config:ems:cs:lpc#limit-value" }
+Number:Power CS_Lpc_Limit { channel="eebus:hems:ems:lpc#limit-value" }
 ```
 
-### Energy Guard: `oh-eg-config` (value provider, writable) - simulation only
+### Energy Guard: `energy-guard` - Only for Testing
 
 **The Energy Guard is a simulation.** In a real household the Energy Guard is hardware that the grid operator controls (e.g. a control box), so openHAB would only ever act as Controllable System there.
 This Thing exists to test the Controllable System side while no such hardware is available.
@@ -136,35 +315,36 @@ Do not use it as a production control path.
 | `lpc`, `lpp`  | `limit-value`    | `Number:Power` | Power limit. Offers 1234 W, 2345 W, 4200 W and 9876 W as selectable states, any other number is accepted as Watt. |
 | `lpc`, `lpp`  | `limit-duration` | `Number:Time`  | Duration of validity. Never commanded: unbounded limit. |
 
-A command on one of these channels remembers the value, echoes it as channel state and sends **one combined** LoadControl write (`isLimitActive`, `value`, `timePeriod`, using the last commanded values of the other two) to **every** bound partner (ADR-047, ADR-052).
+A command on one of these channels remembers the value, echoes it as channel state and sends **one combined** LoadControl write (`isLimitActive`, `value`, `timePeriod`, using the last commanded values of the other two) to **every** bound partner.
 Each partner gets its own resolved `limitId`.
 A failing partner is logged and does not stop the write to the other partners.
+A rejected limit is sent again after 5 s and after 65 s, because a partner rejects a limit until it has received a Heartbeat.
 
-Exactly one `oh-eg-config` per Bridge is the supported configuration.
+The Energy Guard also sends its own **Heartbeat** (every 60 s, timeout 60 s) to every partner.
+The binding binds the partner's LoadControl and DeviceConfiguration features from its own entity before writing.
 
-The Energy Guard also sends its own **Heartbeat** (every 60 s, timeout 60 s) to every partner (ADR-035).
-The binding binds the partner's LoadControl and DeviceConfiguration features from its own entity before writing (ADR-034, ADR-039, ADR-044).
-
-### Controllable System: `oh-cs-config` (value consumer, read-only)
+### Controllable System: `hems` (value consumer, read-only)
 
 | Channel Group | Channel                     | Type           | Description |
 |---------------|-----------------------------|----------------|-------------|
-| `lpc`, `lpp`  | `state`                     | `Number`       | State machine: 0 Init, 1 Unlimited (Controlled), 2 Limited, 3 Failsafe, 4 Unlimited (Autonomous) (ADR-046). |
+| `lpc`, `lpp`  | `state`                     | `Number`       | State machine: 0 Init, 1 Unlimited (Controlled), 2 Limited, 3 Failsafe, 4 Unlimited (Autonomous). |
 | `lpc`, `lpp`  | `limit-active`              | `Switch`       | A limit of the paired Energy Guard is in effect. |
-| `lpc`, `lpp`  | `limit-value`               | `Number:Power` | Limit value of the most recent write. |
-| `lpc`, `lpp`  | `limit-duration`            | `Number:Time`  | Remaining duration of validity, `UNDEF` if unbounded (ADR-033). |
+| `lpc`, `lpp`  | `limit-value`               | `Number:Power` | Limit value of the most recent write. Positive for consumption and production. |
+| `lpc`, `lpp`  | `limit-duration`            | `Number:Time`  | Remaining duration of validity, `UNDEF` if unbounded. |
 | `lpc`, `lpp`  | `failsafe-limit-value`      | `Number:Power` | Failsafe limit configured by the Energy Guard. |
 | `lpc`, `lpp`  | `failsafe-duration-minimum` | `Number:Time`  | Minimum duration of the failsafe limit. |
-| `lpc`, `lpp`  | `heartbeat`                 | trigger        | Fires for every Heartbeat of the Energy Guard; the event carries the heartbeat counter (ADR-045). |
+| `lpc`, `lpp`  | `heartbeat`                 | trigger        | Fires for every Heartbeat of the Energy Guard; the event carries the heartbeat counter. |
 
-**Which Thing carries the values:** the channels are filled on the `oh-cs-config` Thing **under the Bridge that plays the Controllable System** and whose `ski` is the SKI of the Energy Guard.
-The Energy Guard side (`oh-eg-config`) never shows the status of its partners.
+To only receive a limit from the grid operator, create a `hems` Thing and select nothing but the Energy Guard as `gatewaySki`. `shadow-wallbox`, `shadow-heatpump` and `shadow-inverter` have the same `lpc` channels for the limit of a HEMS, `shadow-inverter` also the `lpp` channels.
+The Energy Guard side (`energy-guard`) never shows the status of its partners.
 
-Value processing in short: a received write changes the state machine (limit active: `LIMITED`; limit deactivated: `UNLIMITED_CONTROLLED`; no Heartbeat within the timeout: `FAILSAFE`); the Controllable System republishes the effective values to its SPINE feature and mirrors them into the channels (ADR-021, ADR-022, ADR-032).
+A limit that was not preceded by a Heartbeat within the last 60 s is rejected in the states 0 (Init), 3 (Failsafe) and 4 (Unlimited, Autonomous). In these states the failsafe values can only be changed after a limit was accepted. Both are required by the EEBus implementation guide for LPC V1.1.0, sections 2.11 and 2.14. An energy manager has to send its Heartbeat first, then the limit.
 
-### Monitoring: `oh-entity` (MPC and MGCP)
+Value processing in short: a received write changes the state machine (limit active: `LIMITED`; limit deactivated: `UNLIMITED_CONTROLLED`; no Heartbeat within the timeout: `FAILSAFE`; no limit within 2 minutes after the start: `UNLIMITED_AUTONOMOUS`); the Controllable System republishes the effective values to its SPINE feature and mirrors them into the channels.
 
-`oh-entity` creates the `mpc` channels dynamically once MPC is detected (select MPC under `supportedUseCasesClient`) (ADR-014, ADR-036, ADR-037).
+### Monitoring: MPC and MGCP
+
+`hems` creates these channels once the partner offers the use case. The MPC groups are `wallbox-mpc`, `heatpump-mpc` and `inverter-mpc`.
 All channels are read-only.
 
 | Channel Group | Channel                                            | Type                     | Description |
@@ -174,123 +354,171 @@ All channels are read-only.
 | `mpc`         | `energy-consumed`, `energy-produced`               | `Number:Energy`          | Total consumed / produced energy. |
 | `mpc`         | `current-phase-a`, `-b`, `-c`                      | `Number:ElectricCurrent` | Current per phase. |
 | `mpc`         | `voltage-phase-a`, `-b`, `-c`                      | `Number:ElectricPotential` | Phase-to-neutral voltage. |
-| `mpc`         | `voltage-a-b`, `voltage-b-c`, `voltage-c-a`        | `Number:ElectricPotential` | Phase-to-phase voltage. **Stub, never populated** (no measurement identifier available), only on `oh-mpc-config`. |
 | `mpc`         | `frequency`                                        | `Number:Frequency`       | Grid frequency. |
-| `mgcp`        | `total-active-power`                               | `Number:Power`           | Total active power at the grid connection point, MGCP Scenario 2 (`oh-entity`, dynamic, ADR-040). |
-| `mgcp`        | `total-feed-in-energy`, `total-consumed-energy`    | `Number:Energy`          | Total energy fed into / consumed from the grid, MGCP Scenarios 3 and 4 (ADR-058). |
-| `mgcp`        | `frequency`                                        | `Number:Frequency`       | AC frequency at the grid connection point, MGCP Scenario 7 (ADR-058). |
+| `mgcp`        | `total-active-power`                               | `Number:Power`           | Total active power at the grid connection point, MGCP Scenario 2. |
+| `mgcp`        | `total-feed-in-energy`, `total-consumed-energy`    | `Number:Energy`          | Total energy fed into / consumed from the grid, MGCP Scenarios 3 and 4. |
+| `mgcp`        | `frequency`                                        | `Number:Frequency`       | AC frequency at the grid connection point, MGCP Scenario 7. |
+| `mgcp`        | `current-phase-a`, `-b`, `-c`                      | `Number:ElectricCurrent` | Current per phase at the grid connection point, MGCP Scenario 5. |
+| `mgcp`        | `voltage-phase-a`, `-b`, `-c`                      | `Number:ElectricPotential` | Phase-to-neutral voltage, MGCP Scenario 6. |
+| `mgcp`        | `pv-curtailment-factor`                            | `Number:Dimensionless`   | Limit of the PV feed-in, MGCP Scenario 1. |
 
-`oh-entity` additionally creates dynamic `lpc`/`lpp` channels (`limit-active`, `limit-value`, `limit-duration`, `failsafe-*`) when it receives LPC/LPP as Controllable System.
+### HEMS: `hems`
 
-### HEMS: `oh-hems-config` (ADR-053)
-
-One Thing that builds several local SPINE Entities: Monitoring (MGCP Client, ADR-057), Controllable System (LPC/LPP Server) and one Energy Guard (LPC Client) each for a wallbox and a heat pump. Configure the SKIs `gatewaySki`, `wallboxSki` and `heatPumpSki` (all must be trusted on the parent Bridge; both Energy Guard Entities always exist, a blank SKI just binds it to no device yet).
+One Thing that builds several local SPINE Entities: Monitoring (MGCP Client), Controllable System (LPC/LPP Server) and one Energy Guard each for a wallbox, a heat pump (LPC Client) and an inverter (LPC and LPP Client). Select the devices with `gatewaySki`, `wallboxSki`, `heatPumpSki` and `inverterSki`, all are optional. The Energy Guard Entity of the inverter only exists if one is selected.
 
 | Group | Direction | Meaning |
 | ----- | --------- | ------- |
 | `lpc`, `lpp` | read-only | Limit received from the CLS gateway (Controllable System), failsafe, state, heartbeat. |
 | `wallbox-lpc` ("Wallbox - LPC") | writable | Limit sent **only** to the wallbox (`limit-active`, `limit-value`, `limit-duration`). |
 | `heatpump-lpc` ("Heat Pump - LPC") | writable | Limit sent **only** to the heat pump. |
-| `mgcp` | read-only | Grid connection point measurements of the gateway device (ADR-057). |
-| `wallbox-evse` ("Wallbox - EVSE") | read-only | Charging station data, EVSECC (ADR-054): manufacturer data, operating state, last error. |
-| `wallbox-ev` ("Wallbox - EV") | read-only | Connected vehicle, EVCC (ADR-054): connected, communication standard, identification, manufacturer data. |
-| `wallbox-evcem` ("Wallbox - EV charging measurement") | read-only | EVCEM (ADR-054): charging power, charged energy, current per phase. |
+| `inverter-lpp` ("Inverter - LPP") | writable | Production limit sent **only** to the inverter. |
+| `inverter-lpc` ("Inverter - LPC") | writable | Consumption limit sent **only** to the inverter, e.g. to limit the charging of a battery. |
+| `mgcp` | read-only | Grid connection point measurements of the gateway device. |
+| `wallbox-evse` ("Wallbox - EVSE") | read-only | Charging station data, EVSECC: manufacturer data, operating state, last error. |
+| `wallbox-ev` ("Wallbox - EV") | read-only | Connected vehicle, EVCC: connected, communication standard, identification, manufacturer data, range of the charging power. A vehicle that is plugged in later appears after a few seconds. After it was unplugged, `connected` is `OFF` and the other values are `UNDEF`. |
+| `wallbox-evcem` ("Wallbox - EV charging measurement") | read-only | EVCEM: charging power and current per phase, charged energy. |
+| `wallbox-opev` ("Wallbox - Charging Current Limit") | writable | OPEV: `current-limit-phase-a/b/c` (A) and `limit-active`. A limit below `current-min` pauses charging. |
+| `wallbox-oscev` ("Wallbox - Surplus Charging") | writable | OSCEV: recommended current, usually the photovoltaic surplus. Same Channels as `wallbox-opev`. |
+| `wallbox-evsoc` ("Wallbox - State of Charge") | read-only | EVSOC: `state-of-charge` (%). Only if vehicle and wallbox exchange data, e.g. with ISO 15118. |
+| `heatpump-ohpcf` ("Heat Pump - Flexibility") | writable | OHPCF: `power`, `state`, `pausable` and `stoppable` show the optional consumption. A command to `start-time` schedules it, `command` accepts `STOP`, `PAUSE` and `RESUME`. |
 
-The Thing goes `ONLINE` even without any SKI; the status description then reads `Energy Guard not configured` (no gateway SKI) and/or `Neither wallbox nor heatpump configured`. A configured SKI that the Bridge does not trust keeps it `OFFLINE`. The SKI fields offer the Bridge's trusted SKIs as a list.
+The Thing goes `ONLINE` even without any SKI; the status description then reads `Energy Guard not configured` (no gateway SKI) and/or `Neither wallbox, heat pump nor inverter configured`.
 
-The binding does not split the gateway limit. A rule reads `lpc#limit-value` and commands the two Energy Guard groups, e.g. 4200 W from the gateway as 3000 W for the wallbox and 1200 W for the heat pump.
+For charging with surplus, command the currents of `wallbox-oscev`, then `limit-active` ON. It is a recommendation: a vehicle does not have to follow it, and not every vehicle supports it. If nothing is detected, use `wallbox-opev`, which the vehicle has to respect. Both can be active at the same time.
+
+The binding does not split the gateway limit. A rule reads `lpc#limit-value` and commands the Energy Guard groups, e.g. 4200 W from the gateway as 3000 W for the wallbox and 1200 W for the heat pump. In the same way it passes `lpp#limit-value` to `inverter-lpp`.
 
 Item states in the openHAB UI are not live: press REFRESH to see the current value.
 
-### HEMS counterparts: `oh-wallbox-config` / `oh-hvac-config` (ADR-064)
+### Wallbox and Heat Pump: `shadow-wallbox` / `shadow-heatpump`
 
-The other side of `oh-hems-config`: a wallbox or heat pump that has to obey the limit the HEMS writes and reports its consumption. Create one such Thing per device, each under **its own** `shadow` Bridge (own SHIP identity and SKI), trust the HEMS SKI on it (`ski` auto-selects it when it is the only trusted device) and trust the new Bridge's SKI on the HEMS Bridge (`wallboxSki` / `heatPumpSki`). Only one per Bridge.
+The other side of `hems`: a wallbox or heat pump that has to obey the limit the HEMS writes and reports its consumption. Create one Thing per device and select the HEMS as `ski`. If the HEMS is also in this openHAB, select the new Thing there as `wallboxSki` or `heatPumpSki`.
 
 | Group | Direction | Meaning |
 | ----- | --------- | ------- |
 | `lpc` | read-only | Limit received from the HEMS: `limit-active`, `limit-value`, `limit-duration`, failsafe values, `state`, `heartbeat`. No LPP. |
-| `mpc` | writable | `power`: link an Item with the power the device currently consumes. Each command is published as the MPC Monitored Unit's measurement (Scenario 1). |
+| `mpc` | writable | `power`: link an Item with the power the device currently consumes. Each command is published as measurement (MPC Scenario 1). |
+| `opev` (wallbox) | read-only | Charging current limit per phase received from the HEMS: `limit-active`, `current-limit-phase-a`, `-b`, `-c`. |
+| `oscev` (wallbox) | read-only | Recommended charging current per phase received from the HEMS, same Channels as `opev`. |
+| `evsoc` (wallbox) | writable | `state-of-charge` of the vehicle, 0 to 100 %. |
+| `evcem` (wallbox) | writable | Charging data: `current-l1` to `current-l3` (A), `power-l1` to `power-l3` (W) and `energy` (Wh). |
+| `evsecc`, `evcc` (wallbox) | writable | `operating-state` of the wallbox (`normalOperation`, `failure`) and of the vehicle (`normalOperation`, `standby`). |
+| `ohpcf` (heat pump) | writable | `offer-power` (W) above 0 offers flexible power, 0 withdraws it. `start-time` (read-only) is the start received from the HEMS. `state` is set by the HEMS or the binding, command `running` and `completed` when the consumption starts and ends. |
 
-The binding does not throttle anything: a rule has to react to `lpc#limit-active` / `lpc#limit-value` and to feed `mpc#power`. Until the first value is commanded the MPC measurement list stays empty. Phase-specific power and MPC Scenarios 2 to 5 are not offered.
+The binding does not throttle or start anything: a rule has to react to the limits and to `ohpcf#start-time`, and to feed `mpc#power`. Values are missing until they are commanded for the first time.
 
-### HEMS receives wallbox/heat pump power (ADR-068)
+Limitations: phase values and MPC Scenarios 2 to 5 are not offered. The vehicle always counts as connected and does not monitor the Heartbeat of the energy manager. CEV and EVCS are not offered. The structure follows what a Hager Energy S10 expects, but it is not yet verified with a real one.
 
-`oh-hems-config` has the read-only groups `wallbox-mpc` and `heatpump-mpc`. Once the device at `wallboxSki` / `heatPumpSki` offers MPC (e.g. an `oh-wallbox-config` / `oh-hvac-config` Thing on another Bridge, fed by its `mpc#power`), its measurements (power, plus phase values, energy, current, voltage and frequency if offered) appear there.
+### Inverter: `shadow-inverter`
 
-### Hager S10 counterparts: `oh-wb-s10-config` / `oh-hvac-s10-config` (ADR-067)
+An inverter that has to obey the limits of the HEMS and reports its power. Select the HEMS as `ski`, and this Thing as `inverterSki` if the HEMS is also in this openHAB.
 
-Variants of the counterparts above that announce the entity tree and use cases the Hager S10 actually looks for (see `src/test/resources/discovery-hager-S10.json`). Setup is identical (own `shadow` Bridge, `ski` = Hager SKI, one per Bridge). Entity type is fixed, there is no `entityType` parameter.
+| Group | Direction | Meaning |
+| ----- | --------- | ------- |
+| `lpp` | read-only | Limit for the production received from the HEMS, with failsafe values, `state` and `heartbeat`. |
+| `lpc` | read-only | Limit for the consumption, e.g. while a battery is charged from the grid. Not relevant for an inverter that only has PV. |
+| `mpc` | writable | `power`: link an Item with the current power. **Production is negative**, consumption is positive. |
 
-| Thing | Entities and Server use cases | Extra groups |
-| ----- | ----------------------------- | ------------ |
-| `oh-wb-s10-config` | EVSE: LPC, MPC, EVSECC; child EV: EVCC, EVCEM | `evsecc#operating-state` (`normalOperation`/`failure`), `evcc#operating-state` (`normalOperation`/`standby`), `evcem#current-l1..l3` (A), `evcem#power-l1..l3` (W), `evcem#energy` (Wh) |
-| `oh-hvac-s10-config` | HeatPumpAppliance: LPC, MPC; child Compressor: OHPCF | `ohpcf#offer-power` (W): above 0 announces one pausable/stoppable power sequence, 0 withdraws it |
+The limit values are positive in both groups. `lpp` and `lpc` have their own `state`, one can be limited while the other is not. The binding does not control the inverter: a rule has to read the limits and to set them on the real device, e.g. over Modbus. A limit is an upper bound, it cannot start the charging or discharging of a battery.
 
-Parameters `deviceName`, `vendorName`, `brandName` and (wallbox) `evMacAddress`, `evCommunicationStandard`, `evAsymmetricChargingSupported`, `evMinPowerWatts`, `evMaxPowerWatts` set the announced static data. Limitations: CEV, OPEV, OSCEV, EVSOC, EVCS and OHPCF Scenario 2 are not offered; EVCEM has no measurement constraints; the EV always counts as connected. Not yet verified against a real Hager S10.
+### HEMS receives the power of the devices
+
+`hems` has the read-only groups `wallbox-mpc`, `heatpump-mpc` and `inverter-mpc`. Once the selected device offers MPC (e.g. a `shadow-wallbox`, fed by its `mpc#power`), its measurements (power, plus phase values, energy, current, voltage and frequency if offered) appear there.
+
+### White goods: `shadow-whitegoods`
+
+A washer, dryer or dishwasher that offers a program with a flexible start (FSWG scenarios 1 and 2). `entityType` is `Washer` (default), `Dryer` or `Dishwasher`, `ski` is the HEMS or the Hager S10.
+
+| Channel in group `fswg` | Direction | Meaning |
+| ----------------------- | --------- | ------- |
+| `power`, `duration` | writable | Maximum power and running time of the program |
+| `earliest-start`, `latest-end` | writable | Time frame of the program |
+| `program-ready` | writable | ON offers the program, OFF withdraws it. Set the values above first |
+| `state` | writable | `inactive` and `scheduled` are set by the binding. Command `running` and `completed` when the appliance starts and ends |
+| `start-time` | read-only | Start time received from the HEMS |
+
+The binding does not start the appliance: a rule has to react to `start-time`.
+
+On the other side `hems` has three places for white goods: the programs of the appliances at `washerSki`, `dryerSki` and `dishwasherSki` are shown in the groups `washer-fswg`, `dryer-fswg` and `dishwasher-fswg`. The type of the appliance is not checked, a second washer can use a free place. A command to the `start-time` Channel schedules or moves the start. If the appliance rejects it, the previous start time is shown again. Not yet verified against a real Hager S10 or a real appliance.
 
 ## Demo
 
-The folder `docs/demo` contains a complete test environment that runs inside one openHAB, without any EEBUS device: a grid operator sends a limit to a HEMS, which distributes it to a wallbox and a heat pump.
+The folder `docs/demo` contains a complete test environment that runs inside one openHAB, without any EEBUS device: a grid operator sends a limit to a HEMS, which distributes it to a wallbox and a heat pump. For a feed-in limit the HEMS reduces the inverter. The HEMS also decides when a washer, a dryer and a dishwasher start, and it can charge the car with the surplus of the inverter.
 
 1. Install the binding.
 1. Copy `eebus.things`, `eebus.items` and `eebus.rules` to the `things`, `items` and `rules` folders of your openHAB configuration. No changes are needed.
-1. Wait about one minute until `Demo_Hems_State`, `Demo_Wallbox_State` and `Demo_Heatpump_State` have a value.
+1. Copy `eebus-demo.yaml` to the `yaml` folder. It adds the page **EEBus Demo** to the sidebar of the Main UI.
+1. Wait about two minutes until `Demo_Hems_State`, `Demo_Wallbox_State` and `Demo_Heatpump_State` are no longer 0 (Init). Until then the failsafe limits apply.
+
+The page shows the producers and the consumers with their total power, which is always the same: the grid supplies what is missing or takes what is left. Below is one button per scenario. The limits of the grid operator apply to the grid connection: the HEMS adds its own solar power to a consumption limit and reduces the inverter only by the power that nobody in the house uses.
+
+| Scenario | Expected result |
+|----------|-----------------|
+| Normal day | No limits. The wallbox takes 11000 W, the heat pump 3000 W, the inverter produces 8000 W. Programs of the white goods are canceled |
+| Grid limit 4.2 kW | An evening without sun. The wallbox drops to 3000 W, the heat pump goes to 1200 W in steps of 500 W. Move the slider **Sun** to 5000 W: both get more, but the house still takes at most 4200 W from the grid |
+| Feed-in limit 5 kW | A sunny noon, no car is charging. The heat pump needs 2000 W, so the inverter drops from 10000 W to 7000 W and 5000 W go to the grid. Press **New car, 20 %**: the car uses the sun and the inverter returns to 10000 W |
+| Surplus charging | The HEMS recommends 7.2 A per phase, the car charges with 4968 W and almost nothing goes to the grid |
+| Laundry day | The HEMS starts washer, dryer and dishwasher one after the other. Together with surplus charging the car waits while one of them runs, because less than 6 A per phase are left |
+| New car, 20 % | The car charges with 11000 W and its state of charge starts at 20 % again. It charges 60 times faster than in reality and stops at 100 % |
+
+The sliders change the sun, the charging of the car and the heating demand. Without the page, send the command `NORMAL`, `GRID_LIMIT`, `FEED_IN_LIMIT`, `SURPLUS`, `LAUNDRY` or `NEW_CAR` to the Item `Demo_Scenario`.
+
+The single Items allow more:
 
 | Try this | Expected result |
 |----------|-----------------|
-| Set `Demo_Grid_Limit_Value` to 4200 W, then switch `Demo_Grid_Limit_Active` on | The wallbox drops from 11000 W to 3000 W, the heat pump goes to 1200 W in steps of 500 W |
+| Set `Demo_Inverter_Sun` to 0 W and `Demo_Grid_Limit_Value` to 4200 W, then switch `Demo_Grid_Limit_Active` on | The wallbox drops from 11000 W to 3000 W, the heat pump goes to 1200 W in steps of 500 W |
 | Change `Demo_Grid_Limit_Value` to 2100 W | The wallbox goes to 1500 W, the heat pump to 600 W |
 | Switch `Demo_Grid_Limit_Active` off | Both return to their demand |
+| Set `Demo_Wallbox_Demand` to 0 W, `Demo_Heatpump_Demand` to 2000 W, `Demo_Inverter_Sun` to 10000 W and `Demo_Grid_Production_Value` to 5000 W, then switch `Demo_Grid_Production_Active` on | The inverter drops from -10000 W to -7000 W, `Demo_Grid_Power` is -5000 W |
 | Set `Demo_Grid_Limit_Duration` to 30 s and switch the limit on | The limit ends by itself after 30 s |
-| Change `Demo_Wallbox_Demand` or `Demo_Heatpump_Demand` | The power follows, but never exceeds an active limit |
+| Switch `Demo_Washer_Button` on | The washer offers a program of 2000 W, the HEMS schedules it 30 seconds later. The washer runs for one minute and ends with `completed` |
+| Switch `Demo_Dryer_Button` and `Demo_Dishwasher_Button` on as well | The HEMS starts the three programs one after the other |
+| Command another time to `Demo_Hems_Washer_Start` before the washer runs | The start moves. A time that is too late is rejected |
+| Change `Demo_Wallbox_Demand`, `Demo_Heatpump_Demand` or `Demo_Inverter_Sun` | The power follows, but never exceeds an active limit |
 
-The demo uses the ports 4751 to 4754. The rules only simulate the devices; they do not control real hardware.
-After a change of the Things it takes about 2 to 3 minutes until all Bridges are connected again.
+The demo uses the ports 4751 to 4758. The rules only simulate the devices; they do not control real hardware.
+After a change of the Things it takes about 2 to 3 minutes until all Things are connected again.
 
 ## Full Example
 
-Two Bridges in one openHAB: an Energy Guard that commands a Controllable System and a real device. The local Bridges refer to each other by Thing UID, the real device by its SKI.
+Two Things in one openHAB: an Energy Guard that commands a Controllable System and a real device. The local Things refer to each other by Thing UID, the real device by its SKI.
 
-### Thing Configuration
+### Things
 
 ```java
-Bridge eebus:shadow:energy-guard-sim "EEBus Energy Guard" [
-        vendorCode="OPHAB", deviceBrand="openHAB", deviceModel="Energy Guard", serialNumber="0001",
-        mdnsServiceInstance="openHAB Energy Guard", port=4711,
-        trustedSkis="eebus:shadow:ems", "dd8ba427c0a449180513fbb51bf6f0bbdbf0c821" ] {
-    Thing oh-eg-config limiter "Energy Guard" [ entityType="GridGuard" ]
-}
+Thing eebus:energy-guard:simulation "EEBus Energy Guard" [
+        vendorCode="OPHAB", deviceModel="Energy Guard", serialNumber="0001",
+        mdnsServiceInstance="openHAB Energy Guard", port=4713, entityType="GridGuard",
+        trustedSkis="eebus:hems:ems", "dd8ba427c0a449180513fbb51bf6f0bbdbf0c821" ]
 
-Bridge eebus:shadow:ems "EEBus Controllable System" [
-        vendorCode="OPHAB", deviceBrand="openHAB", deviceModel="CEM", serialNumber="0001",
-        mdnsServiceInstance="EMS", port=4712,
-        trustedSkis="eebus:shadow:energy-guard-sim" ] {
-    Thing oh-cs-config cs "Controllable System" [
-            ski="eebus:shadow:energy-guard-sim",
-            failsafeConsumptionLimitSeedWatts=4200, failsafeDurationMinimumSeedSeconds=7200 ]
-}
+Thing eebus:hems:ems "EEBus Controllable System" [
+        vendorCode="OPHAB", deviceModel="CEM", serialNumber="0002",
+        mdnsServiceInstance="EMS", port=4714,
+        gatewaySki="eebus:energy-guard:simulation",
+        failsafeConsumptionLimitSeedWatts=4200, failsafeDurationMinimumSeedSeconds=7200 ]
 ```
 
-### Item Configuration
+### Items
 
 ```java
 // Simulated Energy Guard (test only): write-only Channels linked to existing Items with the follow profile
-Switch EG_Lpc_Active  { channel="eebus:oh-eg-config:energy-guard-sim:limiter:lpc#limit-active" [profile="follow"] }
-Number:Power EG_Lpc_Limit { channel="eebus:oh-eg-config:energy-guard-sim:limiter:lpc#limit-value" [profile="follow"] }
+Switch EG_Lpc_Active  { channel="eebus:energy-guard:simulation:lpc#limit-active" [profile="follow"] }
+Number:Power EG_Lpc_Limit { channel="eebus:energy-guard:simulation:lpc#limit-value" [profile="follow"] }
 
 // Read-only Channels: new Items showing what the device provides
 
-Number CS_Lpc_State   { channel="eebus:oh-cs-config:ems:cs:lpc#state" }
-Switch CS_Lpc_Active  { channel="eebus:oh-cs-config:ems:cs:lpc#limit-active" }
-Number:Power CS_Lpc_Limit { channel="eebus:oh-cs-config:ems:cs:lpc#limit-value" }
+Number CS_Lpc_State   { channel="eebus:hems:ems:lpc#state" }
+Switch CS_Lpc_Active  { channel="eebus:hems:ems:lpc#limit-active" }
+Number:Power CS_Lpc_Limit { channel="eebus:hems:ems:lpc#limit-value" }
 ```
 
-### Rule Example
+### Rule
 
 ```java
 rule "Heartbeat of the Energy Guard"
 when
-    Channel "eebus:oh-cs-config:ems:cs:lpc#heartbeat" triggered
+    Channel "eebus:hems:ems:lpc#heartbeat" triggered
 then
     logInfo("eebus", "Heartbeat {}", receivedEvent)
 end
@@ -299,15 +527,13 @@ end
 ## Troubleshooting
 
 - **Connection stays pending:** both sides have to trust each other's SKI (see "Trust").
-- **A real device disconnects after you changed the Bridge settings:** the SHIP identity of a paired Bridge must not change. The binding keeps the pinned identity; check the warning in the log and the `identity*` Thing properties.
-- **Channels of the Controllable System stay `NULL`:** check that an `oh-cs-config` with the SKI of the Energy Guard exists under the Controllable System Bridge and is `ONLINE`. Look for `Energy Guard partner at … resolved to …` in the DEBUG log of the `EEBusLpcServerUseCase`/`EEBusLppServerUseCase`.
+- **A real device disconnects after you changed the Thing:** the SHIP identity of a paired Thing must not change. The binding keeps the pinned identity; check the warning in the log and the `identity*` Thing properties.
+- **Channels of the Controllable System stay `NULL`:** check that a `hems` Thing with the Energy Guard as `gatewaySki` exists and is `ONLINE`. Look for `Energy Guard partner at … resolved to …` in the DEBUG log of the `EEBusLpcServerUseCase`/`EEBusLppServerUseCase`.
 - **A real Energy Guard peer rejects LPC writes with `COMMAND_REJECTED` (Error 7):** the peer decides whether it accepts the change; seen with a Hager Energy S10 for several LPC value/active combinations.
-- **Slow stop of a Bridge:** disposing a Bridge can take up to 60 s per Heartbeat, 120 s for a HEMS (jeebus.spine issue #16). It reconnects by itself afterwards.
+- **A Thing stops slowly:** see [Known Issues of jeebus](#known-issues-of-jeebus). It reconnects by itself afterwards.
 
 ## Known Limitations
 
-- `entityAddress` is recorded but not yet used to route data; several entity Things for one device observe the same device-level events.
+- **A lost network can stay unnoticed.** If a device disappears without closing the connection, e.g. because of a broken cable or Wi-Fi, this can take several minutes to be noticed. The Channels keep their values until then.
 - Only the first detected Energy Guard of a Controllable System is tracked.
-- The generic MPC Client of `oh-entity` still looks for the remote actor `CEM`, while the MPC Server of the counterpart Things uses the specified actor `MonitoredUnit`: they do not detect each other. The `oh-hems-config` Thing has its own MPC Client for `MonitoredUnit` (ADR-068).
 - Scenario 4 (constraints) of LPC/LPP is not exposed.
-- `jeebus.ship` and `jeebus.spine` are used as they are; known upstream issues (for example a null `NodeManagement` when a connection closes after the device was closed) are reported there.
