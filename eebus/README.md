@@ -29,7 +29,7 @@ The same way openHAB can limit the charging current of a vehicle, start the heat
 - **The binding does not switch anything.** It transports limits and values. A rule has to distribute and apply a received limit. Do not rely on it as the only protection against overload, and check yourself whether your installation meets the requirements of the grid operator.
 - **Set the failsafe limit.** If the connection to the grid operator or the energy manager is lost, the failsafe limit applies. Its default is 0 W. See [Thing Configuration](#thing-configuration).
 - **Both sides have to trust each other.** openHAB needs the SKI of the device and the device needs the SKI of the Thing. See [Trust](#trust).
-- **Prepare for debugging.** Switch on the debug log before you connect a new device and keep the content of the discovery Channel. Both help with every problem report. See [Debugging](#debugging).
+- **Prepare for debugging.** Switch on the debug log before you connect a new device. The log and the discovery result help with every problem report. See [Debugging](#debugging).
 
 ## Getting Started
 
@@ -65,25 +65,29 @@ log:set TRACE org.openmuc.jeebus.spine.impl.parser.MessageParser
 
 To log everything from the beginning, disable the Thing, set the levels and enable the Thing again. The messages are in `openhab.log`. The log grows quickly, so switch back afterwards with `log:set DEFAULT` and the same logger name.
 
-For a problem report, note the time and what you did, and add the log from the start of the Thing and the content of the [discovery Channel](#discovery-channel) of the device. The log contains IP addresses, SKIs and device names. Check this before you publish it.
+For a problem report, note the time and what you did, and add the log from the start of the Thing and the [discovery result](#discovery-result) of the device. The log contains IP addresses, SKIs and device names. Check this before you publish it.
 
-### Discovery Channel
+### Discovery Result
 
-The Channel `discovery` shows what a connected device offers: its entities, features and use cases as JSON. It is an advanced Channel, so switch on "Show advanced" on the Channels page of the Thing. Link it to a `String` Item:
+The binding stores what each connected device offers: its entities, features and use cases. The result is updated after connecting and when the device changes its structure, e.g. when a vehicle is plugged in. It is kept when the device is disconnected and after a restart of openHAB.
 
-```java
-String Wallbox_Discovery { channel="eebus:hems:home:wallbox-device#discovery" }
+Use the [openHAB console](https://www.openhab.org/docs/administration/console.html) to print it as JSON:
+
+```shell
+Usage: openhab:eebus discovery - List the devices with a stored discovery result
+Usage: openhab:eebus discovery [<deviceId> | <ski> | all] - Print the discovery result of one or all devices as JSON
 ```
 
-| Thing | Channel | Device |
-|-------|---------|--------|
-| `hems` | `gateway-device#discovery`, `wallbox-device#discovery`, `heatpump-device#discovery`, `inverter-device#discovery`, `washer-device#discovery`, `dryer-device#discovery`, `dishwasher-device#discovery` | the device selected for this role |
-| `shadow-...` | `device#discovery` | the HEMS selected as `ski` |
-| `energy-guard` | `device#discovery` | the device in `trustedSkis` that was connected or changed last |
+`all` prints a JSON array. If `useCaseDiscovery` is missing, the device did not report its use cases.
 
-The value is updated after connecting and when the device changes its structure, e.g. when a vehicle is plugged in. It is `UNDEF` while the device is not connected. If `useCaseDiscovery` is missing, the device did not report its use cases.
+```shell
+openhab> openhab:eebus discovery
+d:_n:OPHAB-DemoWallbox-0003 (SKI dd8ba427c0a449180513fbb51bf6f0bbdbf0c821, updated 2026-12-31T13:05:12Z)
+openhab> openhab:eebus discovery d:_n:OPHAB-DemoWallbox-0003
+{"deviceId":"d:_n:OPHAB-DemoWallbox-0003","detailedDiscovery":{"specificationVersionList": ...}
+```
 
-The text can have more than 10000 characters. Exclude the Item from persistence. The JSON contains the device address, which can include a serial number. Check this before you publish it.
+The JSON contains the device address, which can include a serial number. Check this before you publish it.
 
 ### Discovery Files
 
@@ -138,6 +142,7 @@ The complete list for developers is in `docs/jeebus-todo.md`. All open issues: [
 | LPC (consumption limit) | Hager Energy S10, openHAB as Energy Guard | yes, both directions | yes |
 | LPP (production limit) | no | yes, gateway to HEMS and to inverter | yes |
 | MPC (power of wallbox, heat pump and inverter) | no | yes | yes, power only |
+| MOI (values of an inverter), MOB (values of a battery), COB (control of a battery) | no | yes, openHAB as inverter | yes |
 | MGCP (grid connection point) | no | yes | no |
 | EVSECC, EVCC, EVCEM (charging) | no | yes, openHAB as wallbox, without EVSECC | yes |
 | OPEV (charging current limit) | no | yes, both directions | yes |
@@ -171,7 +176,7 @@ A shadow Thing presents a device **without** EEBus as an EEBus device: it sends 
 |------------|-------------|
 | `shadow-wallbox` | Wallbox with vehicle: receives a power limit and a charging current limit per phase, reports its power and the charging data. |
 | `shadow-heatpump` | Heat pump: receives a power limit, reports its power and can offer flexible power that the energy manager schedules, pauses and stops. |
-| `shadow-inverter` | Inverter with PV or battery: receives a limit for its production and one for its consumption, reports its power. |
+| `shadow-inverter` | Inverter with PV or battery: receives a limit for its production and one for its consumption, reports its power. With a battery it also reports its values and receives a charging or discharging power. |
 | `shadow-whitegoods` | Washer, dryer or dishwasher whose start the energy manager can move. |
 
 You only have to link the Channels your device supports. The power limit and the power are sufficient for a simple device.
@@ -198,6 +203,7 @@ A selected device is trusted and connected. Enter its SKI (40 hex characters), o
 |------------|------------|-------------|
 | `hems` | `gatewaySki`, `wallboxSki`, `heatPumpSki`, `inverterSki`, `washerSki`, `dryerSki`, `dishwasherSki` | The device at each place, all are optional. |
 | `shadow-wallbox`, `shadow-heatpump`, `shadow-inverter`, `shadow-whitegoods` | `ski` | The energy manager. |
+| `shadow-inverter` | `gatewaySki` | Meter at the grid connection point (MGCP). Only needed with a battery, and if it is not the energy manager. |
 | `energy-guard` | `trustedSkis` | All devices that get the limits. |
 | all others | `trustedSkis` (advanced) | Devices that may connect in addition. Their measured values are not shown, but a limit they send is applied. |
 
@@ -212,9 +218,10 @@ A Thing without a selected device is `ONLINE` with a hint. It already has its SK
 | `serialNumber`        | text | Serial number. Part of the SHIP ID, fixed at the first start. Use another one for each Thing. | - | yes | no |
 | `mdnsServiceInstance` | text | Name other devices see. | - | yes | no |
 | `deviceType`          | text | SPINE device type. Not available for `shadow-whitegoods`, there it follows from `entityType`. | depends on the Thing type | no | yes |
-| `entityType`          | text | SPINE Entity type. For `shadow-whitegoods` it is `Washer`, `Dryer` or `Dishwasher` and not advanced. Not available for `shadow-wallbox` and `shadow-inverter`, there it is always `EVSE` and `Inverter`. | depends on the Thing type | no | yes |
-| `egEntityType`        | text | Only `hems`: Entity type presented to the wallbox, the heat pump and the inverter. | `GridGuard` | no | yes |
-| `deviceName`, `vendorName`, `brandName` | text | Only `shadow-wallbox`: manufacturer data presented to the energy manager. | `openHAB` | no | yes |
+| `entityType`          | text | SPINE Entity type. For `shadow-whitegoods` it is `Washer`, `Dryer` or `Dishwasher` and not advanced. Not available for `shadow-wallbox` and `shadow-inverter`, there it follows from the Thing. | depends on the Thing type | no | yes |
+| `egEntityType`        | text | Only `hems`: Entity type presented to the wallbox and the heat pump. For the inverter it is always `CEM`, the control of a battery requires it. | `GridGuard` | no | yes |
+| `deviceName`, `vendorName`, `brandName` | text | Only `shadow-wallbox` and `shadow-inverter`: manufacturer data presented to the energy manager. | `openHAB` | no | yes |
+| `softwareRevision`, `hardwareRevision` | text | Only `shadow-inverter`: versions presented to the energy manager. | `1.0` | no | yes |
 
 **The SHIP ID is fixed after the first start.** It consists of `<vendorCode>-<deviceModel>-<serialNumber>` and is stored in the Thing properties `identityVendorCode`, `identityDeviceModel` and `identitySerialNumber`. Later changes are ignored with a warning, because a real device such as the Hager Energy S10 closes the connection if the identity of a paired device changes. To change it, delete the Thing, create it again and pair the devices again.
 
@@ -251,6 +258,23 @@ Only for `shadow-wallbox`.
 | `evAsymmetricChargingSupported` | boolean | Whether the phases can be limited separately. | `true` |
 | `evMinPowerWatts`               | decimal | Minimum charging power in W. | `1380` |
 | `evMaxPowerWatts`               | decimal | Maximum charging power in W. | `11040` |
+
+### Inverter and Battery
+
+Only for `shadow-inverter`.
+
+| Name                            | Type    | Description | Default |
+|---------------------------------|---------|-------------|---------|
+| `inverterType`                  | text    | `Photovoltaic` (no battery), `Battery` (no PV) or `Hybrid` (PV and battery). Without a battery the inverter offers neither MOB nor COB. | `Photovoltaic` |
+| `maxProductionPowerWatts`       | decimal | Highest active power in W according to the data sheet. | `10000` |
+| `maxApparentPowerVoltAmperes`   | decimal | Highest apparent power in VA according to the data sheet (advanced). | `10000` |
+| `gridCode`                      | text    | Connection rule the inverter is set to, as `country;rule;year;details`. Only the rule is required, e.g. `VDE-AR-N4105` or `AT;TORD4;2016;LV` (advanced). | `VDE-AR-N4105` |
+| `batteryCapacityWattHours`      | decimal | Nominal capacity in Wh. | `10000` |
+| `batteryMaxChargePowerWatts`    | decimal | Highest charging power in W. A higher setpoint is rejected. | `5000` |
+| `batteryMaxDischargePowerWatts` | decimal | Highest discharging power in W, as positive value. | `5000` |
+| `batteryType`                   | text    | `liIon`, `leadAcid`, `redoxFlow` or `sodiumIon` (advanced). | `liIon` |
+
+**Changing `inverterType` changes the structure of the device.** The inverter is an Entity below `PV`, `ElectricalStorage` or `PVESHybrid`, as required by the specification. Set it before you pair the Thing with an energy manager.
 
 ### Connection
 
@@ -344,7 +368,7 @@ Value processing in short: a received write changes the state machine (limit act
 
 ### Monitoring: MPC and MGCP
 
-`hems` creates these channels once the partner offers the use case. The MPC groups are `wallbox-mpc`, `heatpump-mpc` and `inverter-mpc`.
+`hems` creates these channels once the partner offers the use case. `shadow-inverter` with a battery also has the group `mgcp`. The MPC groups are `wallbox-mpc`, `heatpump-mpc` and `inverter-mpc`.
 All channels are read-only.
 
 | Channel Group | Channel                                            | Type                     | Description |
@@ -364,7 +388,7 @@ All channels are read-only.
 
 ### HEMS: `hems`
 
-One Thing that builds several local SPINE Entities: Monitoring (MGCP Client), Controllable System (LPC/LPP Server) and one Energy Guard each for a wallbox, a heat pump (LPC Client) and an inverter (LPC and LPP Client). Select the devices with `gatewaySki`, `wallboxSki`, `heatPumpSki` and `inverterSki`, all are optional. The Energy Guard Entity of the inverter only exists if one is selected.
+One Thing that builds several local SPINE Entities: Monitoring (MGCP Client), Controllable System (LPC/LPP Server) and one Energy Guard each for a wallbox, a heat pump (LPC Client) and an inverter (LPC and LPP Client). Select the devices with `gatewaySki`, `wallboxSki`, `heatPumpSki` and `inverterSki`, all are optional. The Energy Guard Entities always exist, so that a device sees them before it is selected.
 
 | Group | Direction | Meaning |
 | ----- | --------- | ------- |
@@ -373,6 +397,9 @@ One Thing that builds several local SPINE Entities: Monitoring (MGCP Client), Co
 | `heatpump-lpc` ("Heat Pump - LPC") | writable | Limit sent **only** to the heat pump. |
 | `inverter-lpp` ("Inverter - LPP") | writable | Production limit sent **only** to the inverter. |
 | `inverter-lpc` ("Inverter - LPC") | writable | Consumption limit sent **only** to the inverter, e.g. to limit the charging of a battery. |
+| `inverter-moi` ("Inverter - Monitoring") | read-only | MOI: data, state and yield of the inverter, see [Inverter](#inverter-of-the-hems). |
+| `inverter-mob` ("Inverter - Battery") | read-only | MOB: values of the battery at the inverter, see [Battery](#battery-at-the-inverter-of-the-hems). |
+| `inverter-cob` ("Inverter - Battery Control") | writable | COB: charges or discharges the battery at the inverter, see [Battery](#battery-at-the-inverter-of-the-hems). |
 | `mgcp` | read-only | Grid connection point measurements of the gateway device. |
 | `wallbox-evse` ("Wallbox - EVSE") | read-only | Charging station data, EVSECC: manufacturer data, operating state, last error. |
 | `wallbox-ev` ("Wallbox - EV") | read-only | Connected vehicle, EVCC: connected, communication standard, identification, manufacturer data, range of the charging power. A vehicle that is plugged in later appears after a few seconds. After it was unplugged, `connected` is `OFF` and the other values are `UNDEF`. |
@@ -389,6 +416,59 @@ For charging with surplus, command the currents of `wallbox-oscev`, then `limit-
 The binding does not split the gateway limit. A rule reads `lpc#limit-value` and commands the Energy Guard groups, e.g. 4200 W from the gateway as 3000 W for the wallbox and 1200 W for the heat pump. In the same way it passes `lpp#limit-value` to `inverter-lpp`.
 
 Item states in the openHAB UI are not live: press REFRESH to see the current value.
+
+### Inverter of the HEMS
+
+Group `inverter-moi`, all read-only. A Channel appears as soon as the inverter reports the value. The active power is in `inverter-mpc`.
+
+| Channel | Meaning |
+| ------- | ------- |
+| `operating-state`, `vendor-state-code` | `normalOperation`, `standby`, `temporarilyNotReady`, `off` or `failure`, and the code of the manufacturer |
+| `state-information` | Active detailed states separated by comma, e.g. `mppt,throttled` or `gridFault`. `none` if there is none. |
+| `pv-availability`, `battery-availability` | `unknown`, `disconnected`, `connected`, `available` or `inOperation` |
+| `grid-connection` | `unknown`, `disconnected` or `connected` |
+| `yield-total`, `yield-day`, `yield-month`, `yield-year` | Energy the PV strings produced, as positive value |
+| `apparent-power`, `reactive-power`, both also with `-phase-a`, `-b`, `-c` | In VA and var. Consumption of inductive power is positive. |
+| `power-factor` | -1 to 1, negative for production |
+| `temperature` | Temperature inside the inverter |
+| `nominal-production-power`, `nominal-consumption-power`, `nominal-apparent-production-power`, `nominal-apparent-consumption-power` | Data sheet values of the inverter |
+| `battery-nominal-charge-power`, `battery-nominal-discharge-power`, both also with `-min` | Data sheet values of the battery on the AC side |
+| `battery-charge-power-max`, `battery-discharge-power-max` | Highest AC power the battery can use |
+| `battery-time-to-charge-power-max`, `battery-time-to-discharge-power-max` | Time until this power is reached |
+| `grid-code`, `device-name`, `device-code`, `serial-number`, `software-revision`, `hardware-revision`, `vendor-name`, `brand-name`, `manufacturer-label` | Identification |
+
+The yields of previous days, months and years are not shown, use the persistence of openHAB. If a device reports several inverters, only the first one is shown.
+
+### Battery at the Inverter of the HEMS
+
+An inverter with a battery can offer two use cases: MOB reports the values of the battery, COB controls its power. The setpoints go to the inverter, which controls all its batteries together.
+
+**Values**, group `inverter-mob`, all read-only. A Channel appears as soon as the inverter reports the value: `state-of-charge` and `state-of-health` (%), `state-of-energy`, `usable-capacity` and `nominal-capacity`, `power`, `current` and `voltage` (DC, positive while charging), `charged-energy`, `discharged-energy`, `nominal-charge-power`, `nominal-discharge-power`, `operating-state`, `battery-type`, `cycle-count`, `temperature` and the manufacturer data. If an inverter reports several batteries, only the first one is shown.
+
+**Control**, group `inverter-cob`:
+
+| Channel | Direction | Meaning |
+| ------- | --------- | ------- |
+| `control-mode` | writable | `power`: you set the power of the battery. `pcc`: you set the power at the grid connection point and the inverter regulates it. Nothing is sent before the first command. |
+| `battery-power` | writable | Setpoint for `power`. **Positive charges, negative discharges.** |
+| `grid-power` | writable | Setpoint for `pcc`. Positive is consumption from the grid, negative feed-in, 0 W is self-consumption. |
+| `setpoint-active` | writable | ON activates the setpoint. While it is OFF the inverter uses its default, usually 0 W. |
+| `max-charge-power`, `max-discharge-power` | writable | Limits of the battery for `pcc`, optional, both positive. |
+| `active-control-mode` | read-only | Mode reported by the inverter. With `auto` it decides itself, e.g. to protect the battery. |
+| `battery-power-min`, `battery-power-max` | read-only | Range the inverter permits. Values outside are reduced to it. |
+
+```java
+rule "Charge the battery with cheap energy"
+when
+    Time cron "0 0 2 * * ?"
+then
+    HEMS_Battery_Power.sendCommand(3000|W)
+    HEMS_Battery_Setpoint_Active.sendCommand(ON)
+    HEMS_Battery_Mode.sendCommand("power")
+end
+```
+
+The last command stays valid until you change it, and it is sent again after a reconnect. To give the control back, e.g. at 5 o'clock in this example, command `grid-power` 0 W and the mode `pcc`. An energy manager is not permitted to select `auto`. If the connection is lost, the inverter uses its failsafe setpoint after 2 minutes. Limits of LPC and LPP have priority over COB.
 
 ### Wallbox and Heat Pump: `shadow-wallbox` / `shadow-heatpump`
 
@@ -418,8 +498,31 @@ An inverter that has to obey the limits of the HEMS and reports its power. Selec
 | `lpp` | read-only | Limit for the production received from the HEMS, with failsafe values, `state` and `heartbeat`. |
 | `lpc` | read-only | Limit for the consumption, e.g. while a battery is charged from the grid. Not relevant for an inverter that only has PV. |
 | `mpc` | writable | `power`: link an Item with the current power. **Production is negative**, consumption is positive. |
+| `moi` | writable | State and values of the inverter for the energy manager: `operating-state`, `vendor-state-code`, `state-information`, `pv-availability`, `battery-availability`, `grid-connection`, `apparent-power`, `reactive-power`, `power-factor`, `yield-total`, `yield-day`, `yield-month`, `yield-year` (all yields positive) and `temperature`. The texts are the same as in [Inverter](#inverter-of-the-hems), others are ignored. Required is `yield-total`, except for the type `Battery`. |
 
 The limit values are positive in both groups. `lpp` and `lpc` have their own `state`, one can be limited while the other is not. The binding does not control the inverter: a rule has to read the limits and to set them on the real device, e.g. over Modbus. A limit is an upper bound, it cannot start the charging or discharging of a battery.
+
+**With a battery**, i.e. `inverterType` is `Battery` or `Hybrid`, three more groups are used:
+
+| Group | Direction | Meaning |
+| ----- | --------- | ------- |
+| `mob` | writable | Values of the battery for the energy manager: `state-of-charge`, `state-of-health` (%), `state-of-energy`, `usable-capacity` (Wh), `power`, `current`, `voltage` (DC, positive while charging), `charged-energy`, `discharged-energy` (both positive) and `operating-state` (`normalOperation`, `standby`, `temporarilyNotReady`, `off`, `failure`). Required are the state of charge, power, current and voltage. |
+| `cob` | read-only, except `control-mode` | What the inverter has to do with its battery now, see below. |
+| `mgcp` | read-only | Measurements at the grid connection point, needed to regulate `grid-power`. They come from the energy manager or from the meter selected as `gatewaySki`, if one of them offers MGCP. |
+
+The binding already applies the rules of the specification, including default and failsafe values. Your rule only has to read two Channels, at most one of them has a value:
+
+| Channel of `cob` | Your rule has to ... |
+| ---------------- | -------------------- |
+| `battery-power` has a value | charge (positive) or discharge (negative) with this power |
+| `grid-power` has a value | regulate the battery so that the grid connection point has this power, and respect `max-charge-power` and `max-discharge-power` if they have a value |
+| both are `UNDEF` | leave the decision to the real inverter |
+
+`state` shows the reason: 0 Init, 1 battery power, 2 grid power, 3 automatic with energy manager, 4 automatic without energy manager, 5 Failsafe. After a start and in the failsafe state the setpoint is 0 W until the energy manager sets another failsafe value. Command `auto` to `control-mode` while the inverter has to decide itself, e.g. to protect the battery, and `power` or `pcc` to return. This is only possible while an energy manager controls the battery.
+
+**Priority of the limits:** LPC and LPP have a higher priority. For the type `Battery` the binding already reduces `battery-power` to these limits. For `Hybrid` and for `grid-power` your rule has to check `lpc` and `lpp`, because only the real inverter knows the power of its PV strings.
+
+Not offered, all optional or recommended in MOI: yields of previous periods, apparent and reactive power of each phase, value ranges, the highest consumption and the time the battery needs to reach its highest power. MPS (Monitoring of PV String) is recommended for an inverter with PV and is not offered either.
 
 ### HEMS receives the power of the devices
 
